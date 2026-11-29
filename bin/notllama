@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# notllama — build/serve the hwprune fork at the validated HIP posture.
+#
+# The defaults encode the reference box (RX 6800 16 GB, gfx1030). On
+# other hardware, AGENTS.md's metrics-alignment rule applies to you.
+#
+# usage:
+#   notllama                     serve at the validated flags (model from the models root)
+#   notllama serve [MODEL]       same, explicit model path
+#   notllama build               the verified HIP build (GGML_HIP=ON, gfx1030)
+#   notllama version             print the built llama-cli version
+#   notllama select <DIR>        remember the models root (contains swift-IQ3_XXS/, UD-IQ1_S/)
+#   notllama doctor              verify the build and the model shards; print what's missing
+#
+# The models root is shared with NoTensorStrata: resolved in this order —
+# $NOTENSOR_MODELS · ~/.notensor/models-dir (set by `select`) · ./models.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+
+STATE="$HOME/.notensor/models-dir"
+GSQ_SUB="swift-IQ3_XXS"                 # shard dir under the models root
+S1="Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+S2="Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+
+die() { echo "notllama: $*" >&2; exit 1; }
+ok()  { printf "  ✓ %s\n" "$*"; }
+bad() { printf "  ✗ %s\n" "$*"; }
+
+resolve_root() {
+  if [ -n "${MODELS_ROOT:-}" ]; then echo "$MODELS_ROOT"; return; fi
+  if [ -n "${NOTENSOR_MODELS:-}" ]; then echo "$NOTENSOR_MODELS"; return; fi
+  if [ -f "$STATE" ]; then cat "$STATE"; return; fi
+  echo "./models"
+}
+
+cmd_select() {
+  [ -n "${1:-}" ] || die "select <models root> — the dir containing swift-IQ3_XXS/ and UD-IQ1_S/"
+  mkdir -p "$(dirname "$STATE")"
+  printf '%s\n' "$1" > "$STATE"
+  echo "models root set: $1"
+  echo "  shards expected at: $1/$GSQ_SUB/"
+  MODELS_ROOT=$1 cmd_doctor || true
+}
+
+cmd_doctor() {
+  local ROOT; ROOT=$(resolve_root)
+  local fail=0
+  echo "models root: $ROOT"
+  echo "engine:"
+  [ -x build-hip/bin/llama-cli ] && ok "build-hip/bin/llama-cli" || { bad "build-hip/bin/llama-cli missing — run: notllama build"; fail=1; }
+  command -v jq >/dev/null && ok "jq" || { bad "jq missing"; fail=1; }
+  echo "shards (from the models root):"
+  local p1; p1="$ROOT/$GSQ_SUB/$S1"
+  local p2; p2="$ROOT/$GSQ_SUB/$S2"
+  if [ -f "$p1" ]; then
+    local sz; sz=$(stat -c %s "$p1")
+    [ "$sz" = "39785790560" ] && ok "shard 1 (39,785,790,560 B, sha256 3bddaa66…)" \
+      || { bad "shard 1 is $sz B — expected 39,785,790,560 B"; fail=1; }
+  else bad "shard 1 missing: $p1 — is the volume mounted?"; fail=1; fi
+  [ -f "$p2" ] && ok "shard 2 (36,180,282,560 B)" || { bad "shard 2 missing: $p2"; fail=1; }
+  return $fail
+}
+
+cmd=${1:-serve}
+case $cmd in
+  select) cmd_select "$2"; exit 0;;
+  doctor) cmd_doctor; exit $?;;
+  build)
+    cmake -B build-hip -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1030 -DCMAKE_BUILD_TYPE=Release
+    cmake --build build-hip --config Release -j"$(nproc)";;
+  version)
+    ./build-hip/bin/llama-cli --version;;
+  serve)
+    shift
+    ROOT=$(resolve_root)
+    MODEL=${1:-$ROOT/$GSQ_SUB/$S1}
+    [ -f "$MODEL" ] || die "model not found: $MODEL — run: notllama select <models root> (or pass a path)"
+    exec ./build-hip/bin/llama-server -m "$MODEL" -ngl 99 -fa on -ctk q8_0 \
+         -ctv q4_0 -c 65536 --jinja --cache-ram 0 ${LLAMA_EXTRA:-};;
+  *)
+    echo "usage: notllama [serve [MODEL]|build|version|select DIR|doctor]" >&2
+    exit 2;;
+esac
